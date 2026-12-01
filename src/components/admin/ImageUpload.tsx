@@ -123,7 +123,7 @@ export default function ImageUpload({
       )}
 
       <p className="mt-1.5 text-xs text-gray-400">
-        JPG, PNG, WEBP, atau SVG · otomatis dikonversi ke WEBP & dikompres
+        JPG, PNG, WEBP, atau SVG · otomatis dioptimalkan &amp; dikompres
         hingga 500 KB.{hint ? ` ${hint}` : ""}
       </p>
 

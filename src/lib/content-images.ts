@@ -3,37 +3,43 @@
  * sponsor logos, OG images). Replaces the old "paste a Google Drive link"
  * flow.
  *
- * Every raster upload (JPG/PNG/WEBP) is converted to WEBP in the browser
- * before it reaches the network: one format everywhere means the gallery,
- * the news cover, and every product photo decode the same way, and WEBP at
- * the same visual quality is routinely 25-35% smaller than PNG/JPEG. SVG is
- * passed through untouched - it is already vector and converting it to a
- * raster format would only throw away its scalability for no size gain.
+ * Every raster upload (JPG/PNG/WEBP) is resized down and re-encoded in the
+ * browser before it reaches the network. WEBP is preferred (smaller at the
+ * same visual quality, and the gallery/news/product photos all decode the
+ * same way), but it is only used if the browser can actually ENCODE it:
+ * Safari - including iOS, where a lot of the committee posts from - decodes
+ * WEBP fine yet silently returns a PNG for `canvas.toBlob("image/webp")`,
+ * ignoring the quality argument. That PNG is routinely bigger than the
+ * source photo, so the old quality-only loop could never get under 500 KB
+ * and every upload from an iPhone failed. We probe the encoder and fall back
+ * to JPEG when WEBP is not really available. SVG is passed through untouched
+ * - it is already vector.
  *
- * The browser-side compression loop re-encodes at falling quality until the
- * WEBP blob is at or under 500 KB, or gives up after a fixed number of
- * steps (a few at very low quality is still better than rejecting the
- * upload outright). The original file is still capped at 2 MB before any
- * of this starts, so a phone photo straight off a 50 MP camera does not
- * hang the tab trying to decode it.
+ * The compression loop runs a quality ladder, then shrinks the canvas and
+ * retries, until the blob fits. The image is also capped to 1600 px on its
+ * longest edge up front, so a 48 MP phone photo becomes a web-sized file
+ * instead of a 10 MB canvas. Input is capped at 20 MB only to avoid asking
+ * the browser to decode something absurd.
  *
  * The bucket is public so the storefront can show the image straight from
  * its URL; row level security only lets signed-in staff write.
  */
 const BUCKET = "content-images";
-const MAX_INPUT_BYTES = 2 * 1024 * 1024;
+const MAX_INPUT_BYTES = 20 * 1024 * 1024;
 const MAX_OUTPUT_BYTES = 500 * 1024;
+/** Longest edge of the encoded image. Covers are never wider than this. */
+const MAX_EDGE = 1600;
 const ACCEPTED = ["image/jpeg", "image/png", "image/webp", "image/svg+xml"];
 const RASTER_ACCEPTED = ["image/jpeg", "image/png", "image/webp"];
 
-export const IMAGE_MAX_MB = 2;
+export const IMAGE_MAX_MB = 20;
 export const IMAGE_ACCEPT = ACCEPTED.join(",");
 
-/** Client-side guard; the bucket enforces the same limit server-side. */
+/** Client-side guard; the bucket enforces the same output limit server-side. */
 export function validateImage(file: File): string | null {
   if (!ACCEPTED.includes(file.type))
     return "Format tidak didukung. Gunakan JPG, PNG, WEBP, atau SVG.";
-  if (file.size > MAX_INPUT_BYTES) return "Ukuran gambar melebihi 2 MB.";
+  if (file.size > MAX_INPUT_BYTES) return "Ukuran gambar melebihi 20 MB.";
   return null;
 }
 
@@ -53,45 +59,94 @@ function loadImage(url: string): Promise<HTMLImageElement> {
   });
 }
 
-function canvasToBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob | null> {
-  return new Promise((resolve) => canvas.toBlob(resolve, "image/webp", quality));
+function canvasToBlob(
+  canvas: HTMLCanvasElement,
+  type: string,
+  quality: number
+): Promise<Blob | null> {
+  return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
 }
 
 /**
- * Converts any raster image to WEBP, iterating quality downward until the
- * result fits `MAX_OUTPUT_BYTES`. Returns the original dimensions alongside
- * the blob so callers can store the image's natural aspect ratio.
+ * Resizes and re-encodes a raster image until it fits `MAX_OUTPUT_BYTES`.
+ * Returns the blob with the format actually used, so callers store the right
+ * file extension and content type.
  */
-async function toCompressedWebp(
-  file: File
-): Promise<{ blob: Blob; width: number; height: number }> {
+async function toCompressedImage(file: File): Promise<{
+  blob: Blob;
+  width: number;
+  height: number;
+  ext: string;
+  contentType: string;
+}> {
   const objectUrl = URL.createObjectURL(file);
   try {
     const img = await loadImage(objectUrl);
+    let width = img.naturalWidth;
+    let height = img.naturalHeight;
+    const initialScale = Math.min(1, MAX_EDGE / Math.max(width, height));
+    width = Math.max(1, Math.round(width * initialScale));
+    height = Math.max(1, Math.round(height * initialScale));
+
     const canvas = document.createElement("canvas");
-    canvas.width = img.naturalWidth;
-    canvas.height = img.naturalHeight;
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("Browser tidak mendukung konversi gambar.");
-    ctx.drawImage(img, 0, 0);
 
-    let blob = await canvasToBlob(canvas, 0.92);
-    // Falling back through a fixed quality ladder is simpler and more
-    // predictable than a binary search, and five steps is plenty - WEBP's
-    // size curve is steep enough that quality 0.3 almost always clears
-    // 500 KB for anything a phone or a sponsor logo would produce.
-    const ladder = [0.8, 0.65, 0.5, 0.4, 0.3];
-    for (const q of ladder) {
-      if (!blob || blob.size <= MAX_OUTPUT_BYTES) break;
-      blob = await canvasToBlob(canvas, q);
+    const draw = (background?: string) => {
+      canvas.width = width;
+      canvas.height = height;
+      // Setting width/height resets context state, so these must be re-applied
+      // on every draw, not just once.
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
+      if (background) {
+        ctx.fillStyle = background;
+        ctx.fillRect(0, 0, width, height);
+      } else {
+        ctx.clearRect(0, 0, width, height);
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+    };
+    draw();
+
+    // Ask for WEBP, but verify: Safari returns a PNG (ignoring quality) while
+    // claiming nothing, which is what made iPhone uploads impossible. JPEG
+    // is honoured everywhere, so it is the fallback.
+    let contentType = "image/webp";
+    let blob = await canvasToBlob(canvas, contentType, 0.8);
+    if (!blob || blob.type !== "image/webp") {
+      contentType = "image/jpeg";
+      // JPEG has no transparency; paint white so transparent PNGs do not turn
+      // black instead of disappearing.
+      draw("#ffffff");
+      blob = await canvasToBlob(canvas, contentType, 0.8);
     }
-    if (!blob) throw new Error("Gagal mengonversi gambar ke WEBP.");
+    if (!blob) throw new Error("Gagal mengonversi gambar.");
+    const ext = contentType === "image/webp" ? "webp" : "jpg";
+
+    const ladder = [0.7, 0.55, 0.42, 0.3];
+    let shrinks = 0;
+    while (blob.size > MAX_OUTPUT_BYTES && shrinks < 4) {
+      for (const q of ladder) {
+        blob = await canvasToBlob(canvas, contentType, q);
+        if (!blob) throw new Error("Gagal mengonversi gambar.");
+        if (blob.size <= MAX_OUTPUT_BYTES) break;
+      }
+      if (blob.size <= MAX_OUTPUT_BYTES) break;
+      // Still too big even at low quality: the resolution, not the quality,
+      // is the problem. Shrink and run the ladder again.
+      width = Math.max(1, Math.round(width * 0.75));
+      height = Math.max(1, Math.round(height * 0.75));
+      draw(contentType === "image/jpeg" ? "#ffffff" : undefined);
+      shrinks++;
+    }
+
     if (blob.size > MAX_OUTPUT_BYTES) {
       throw new Error(
         "Gambar masih di atas 500 KB setelah dikompres maksimal. Gunakan foto dengan resolusi lebih kecil."
       );
     }
-    return { blob, width: img.naturalWidth, height: img.naturalHeight };
+    return { blob, width, height, ext, contentType };
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
@@ -135,12 +190,12 @@ export async function uploadContentImage(
       contentType = "image/svg+xml";
       uploadBytes = file;
     } else if (RASTER_ACCEPTED.includes(file.type)) {
-      const converted = await toCompressedWebp(file);
+      const converted = await toCompressedImage(file);
       uploadBytes = converted.blob;
       width = converted.width;
       height = converted.height;
-      ext = "webp";
-      contentType = "image/webp";
+      ext = converted.ext;
+      contentType = converted.contentType;
     } else {
       return { error: "Format tidak didukung." };
     }

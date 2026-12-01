@@ -461,7 +461,7 @@ export default function AdminProdukPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          <DbStatus live={live} loading={loading} error={error} saving={saving} />
+          <DbStatus live={live} loading={loading} error={error ? friendlyError(error) : null} saving={saving} />
           <button
             onClick={() => {
               setIsNew(true);

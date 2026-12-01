@@ -46,6 +46,16 @@ const SEED_CATEGORIES: Category[] = [
   { id: "cat-pengumuman", name: "Pengumuman", order_index: 4 },
 ];
 
+/** Pesan galat Postgres → kalimat yang bisa dipahami pengurus. */
+function friendlyError(msg: string): string {
+  if (/duplicate key.*slug/i.test(msg))
+    return "Slug sudah dipakai artikel lain. Ganti slug-nya.";
+  if (/permission denied|row-level security|42501/i.test(msg)) {
+    return "Akunmu tidak punya izin menu Berita. Minta Admin memberi izin departemenmu di menu Pengguna.";
+  }
+  return msg;
+}
+
 export default function AdminBeritaPage() {
   const { items, loading, live, error, saving, save, remove } = useCollection<Article>(
     "articles",
@@ -180,7 +190,7 @@ export default function AdminBeritaPage() {
           <p className="mt-1 text-sm text-gray-500">Tulis, jadwalkan, dan sorot kabar kegiatan HMTL.</p>
         </div>
         <div className="flex items-center gap-3">
-          <DbStatus live={live} loading={loading} error={error} saving={saving} />
+          <DbStatus live={live} loading={loading} error={error ? friendlyError(error) : null} saving={saving} />
           <button
             onClick={() => setEditing({ article: blank(), isNew: true })}
             className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-emerald-600 px-4 text-sm font-medium text-white transition-colors hover:bg-emerald-700"
@@ -338,7 +348,7 @@ export default function AdminBeritaPage() {
           isNew={editing.isNew}
           categories={categories}
           takenSlugs={items.filter((a) => a.id !== editing.article.id).map((a) => a.slug)}
-          saveError={error}
+          saveError={error ? friendlyError(error) : null}
           onAddCategory={async (name) => {
             const existing = categories.find((c) => c.name.toLowerCase() === name.toLowerCase());
             if (existing) return existing.name;
